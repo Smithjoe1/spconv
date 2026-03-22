@@ -13,6 +13,316 @@
  See the License for the specific language governing permissions and
  limitations under the License.
 -->
+
+# spconv — CUDA 13 / C++17 / sm_86 / bf16 Fork
+
+This is a fork of [traveller59/spconv](https://github.com/traveller59/spconv) with patches to support:
+
+- **CUDA 13.0** (official release supports up to CUDA 12.8)
+- **C++17** (CUDA 13 mandates C++17 minimum; official build uses C++14)
+- **sm_86** — RTX 30xx GPUs (3060, 3070, 3080, 3090)
+- **bfloat16 (bf16)** inference, required by TRELLIS2 and similar models
+- Use as the sparse conv backend for **TRELLIS2 in ComfyUI**
+
+Pre-built wheels are attached to the [Releases](../../releases) page.
+
+---
+
+## Tested Environment
+
+| Component | Version |
+|-----------|---------|
+| GPU | RTX 3060 (sm_86) |
+| CUDA | 13.0 |
+| C++ Standard | C++17 |
+| Python | 3.12 |
+| PyTorch | 2.10 |
+| OS | Ubuntu 24 |
+
+---
+
+## Quick Install — Pre-built Wheel
+
+If your environment matches the tested environment above, just install the wheels directly.
+You need both **cumm** (dependency) and **spconv**:
+
+```bash
+# 1. Install cumm first (required dependency, also patched for CUDA 13)
+pip install https://github.com/Smithjoe1/cumm/releases/download/v0.8.2-cuda13-sm86/cumm-0.8.2-cp312-cp312-linux_x86_64.whl
+
+# 2. Install spconv
+pip install https://github.com/Smithjoe1/spconv/releases/download/v2.x-cuda13-sm86/spconv-2.3.8-cp312-cp312-linux_x86_64.whl
+
+# 3. Verify
+python -c "import spconv; print(spconv.__version__)"
+```
+
+> **Note:** These wheels are built for Python 3.12, CUDA 13.0, Linux x86_64 only.
+> For other configurations you must build from source (see below).
+
+---
+
+## Why These Patches Were Needed
+
+### The Problem
+
+Running TRELLIS2 on an RTX 3060 with CUDA 13.0 requires spconv as the sparse
+convolution backend. The official spconv release fails in three distinct ways:
+
+**1. C++ standard mismatch**
+CUDA 13.0 requires C++17 as the minimum standard. The official spconv build
+system specifies C++14 throughout, causing compilation failures.
+
+**2. Missing bf16 support**
+TRELLIS2 runs inference in bfloat16. spconv had no dtype mapping for
+`torch.bfloat16`, causing a `KeyError` on any bf16 tensor. Additionally,
+the C++ GEMM tuner fires an unrecoverable assertion (not a catchable Python
+exception) when asked to tune for bf16 on sm_86, for which no compiled kernel
+exists in the official build.
+
+**3. RTLD_GLOBAL import failure**
+When Python loads `spconv.core_cc`, it needs cumm's pybind11 types already
+registered in the global symbol table. Without `RTLD_GLOBAL`, you get:
+```
+ImportError: arg(): could not convert default argument 'workspace: tv::Tensor'
+```
+
+---
+
+## Patches Applied
+
+Six patches were required. All changes are minimal and surgical — no
+architectural changes, no new dependencies.
+
+---
+
+### Patch 1 — `spconv/cppconstants.py` — RTLD_GLOBAL
+
+**Problem:**
+```
+ImportError: arg(): could not convert default argument 'workspace: tv::Tensor'
+```
+cumm's pybind11 types must be registered in the global dynamic linker symbol
+table before spconv's extension module loads. Without `RTLD_GLOBAL`, the types
+are in a private namespace and pybind11 cannot match them across module boundaries.
+
+**Fix:** Add `RTLD_GLOBAL` to the `dlopen` flags when loading `spconv.core_cc`.
+
+---
+
+### Patch 2 — `spconv/cppcore.py` — bf16 dtype map
+
+**Problem:**
+```python
+KeyError: torch.bfloat16
+```
+Any operation involving a bf16 tensor would crash because `torch.bfloat16`
+was absent from `_TORCH_DTYPE_TO_TV`, the dict that maps PyTorch dtypes to
+cumm's internal type system.
+
+**Fix:** Added `torch.bfloat16: tv.bfloat16` to `_TORCH_DTYPE_TO_TV`.
+
+---
+
+### Patch 3 — `spconv/cppcore.py` — torch.mm dtype cast in Native algo path
+
+**Problem:**
+The Native algorithm path calls `torch.mm(features, filters)` directly.
+Both tensors must have identical dtype. Two code paths in the
+`not all_weight_is_krsc` branch were missing the dtype cast, causing:
+```
+RuntimeError: expected scalar type Half but found BFloat16
+```
+
+**Fix:** Added explicit `.to(dtype)` cast for features and filters in
+the two affected `not all_weight_is_krsc` branches.
+
+---
+
+### Patch 4 — `spconv/algo/conv.py` — bf16 → Native algo redirect
+
+**Problem:**
+The C++ GEMM tuner (`ConvTunerSimple`, `GemmTunerSimple`) fires a hard C++
+`assert()` — not a catchable Python exception — when asked to profile bf16
+on sm_86, because no compiled kernel exists for that dtype/arch combination.
+This crashes the entire process with no useful error message.
+
+**Fix:** Intercept **before** the tuner is called. At the algo selection point
+(before indice pair generation, which must match the algo), redirect any bf16
+input to `ConvAlgo.Native`. This completely bypasses the C++ tuner for bf16
+and falls through to the Python `torch.mm` implementation in Patch 3.
+
+The intercept must happen before indice pair generation because the indice
+pairs are format-specific — changing algo after generating them produces
+incorrect results.
+
+---
+
+### Patch 5 — `spconv/algo/ops.py` — SPCONV_CPP_GEMM gate
+
+**Problem:**
+The C++ GEMM gate was unconditional:
+```python
+if SPCONV_CPP_GEMM:
+    # always took this branch, even for Native algo
+```
+This blocked the Native/bf16 path from reaching the Python `torch.mm`
+fallback even after Patch 4 set the algo correctly.
+
+**Fix:** Added `and algo != ConvAlgo.Native` to the gate condition so the
+Native algo always falls through to the Python implementation.
+
+---
+
+### Patch 6 — `spconv/algo/ops.py` — tune_and_cache IndexError fallback
+
+**Problem:**
+For dtypes where the profile list is empty, `tune_and_cache` raises
+`IndexError: list index out of range`. This is not caught anywhere and
+crashes inference.
+
+**Fix:** Wrap `tune_and_cache` in a try/except for `IndexError`. On failure,
+fall back to a `torch.mm` scatter-gather loop using `indice_pairs` directly
+with `index_add_`. This is functionally equivalent for the supported cases
+and numerically correct.
+
+---
+
+## Build From Source
+
+### Prerequisites
+
+You must build the patched **cumm** first — see the companion fork at
+[Smithjoe1/cumm](https://github.com/Smithjoe1/cumm).
+
+```bash
+# Required system packages
+sudo apt install -y build-essential cmake ninja-build git
+
+# Verify CUDA 13 is available
+nvcc --version   # should show 13.x
+
+# Verify PyTorch sees the GPU
+python -c "import torch; print(torch.cuda.get_device_capability())"
+# Should print (8, 6) for RTX 30xx
+```
+
+### Step 1 — Build and install cumm
+
+```bash
+git clone https://github.com/Smithjoe1/cumm.git
+cd cumm
+
+export CUDACXX=/usr/local/cuda/bin/nvcc
+export TORCH_CUDA_ARCH_LIST="8.6"
+export CFLAGS="-std=c++17"
+export CXXFLAGS="-std=c++17"
+export CUMM_DISABLE_JIT=1
+
+pip install -e . --no-build-isolation
+cd ..
+```
+
+### Step 2 — Build and install spconv
+
+```bash
+git clone https://github.com/Smithjoe1/spconv.git
+cd spconv
+
+# These must all be set — do not skip any
+export CUDACXX=/usr/local/cuda/bin/nvcc
+export TORCH_CUDA_ARCH_LIST="8.6"
+export CFLAGS="-std=c++17"
+export CXXFLAGS="-std=c++17"
+export CUMM_DISABLE_JIT=1
+export SPCONV_DISABLE_JIT=1
+
+pip install -e . --no-build-isolation
+```
+
+### Step 3 — Build wheel files (optional, for distribution)
+
+```bash
+# In the spconv directory
+pip install build
+python -m build --wheel --no-isolation
+
+# Wheel will be in dist/
+ls dist/
+# spconv-2.3.8-cp312-cp312-linux_x86_64.whl
+```
+
+### Step 4 — Verify the installation
+
+```bash
+python - <<'EOF'
+import torch
+import spconv.pytorch as spconv
+
+# Create a simple sparse tensor and run a SubMConv3d in bf16
+# (this is the exact operation TRELLIS2 uses)
+device = torch.device('cuda:0')
+n = 1000
+coords = torch.cat([
+    torch.zeros(n, 1, dtype=torch.int32),
+    torch.randint(0, 32, (n, 3), dtype=torch.int32)
+], dim=1).to(device)
+feats = torch.randn(n, 32, device=device, dtype=torch.bfloat16)
+
+sp = spconv.SparseConvTensor(feats, coords, [32, 32, 32], batch_size=1)
+conv = spconv.SubMConv3d(32, 32, 3, padding=1, bias=False).to(device).to(torch.bfloat16)
+
+with torch.no_grad():
+    out = conv(sp)
+
+print(f"Input  feats: {sp.features.shape}  dtype={sp.features.dtype}")
+print(f"Output feats: {out.features.shape}  dtype={out.features.dtype}")
+print(f"Output norm:  {out.features.float().norm():.4f}  (must be > 0)")
+assert out.features.float().norm() > 0, "DEAD OUTPUT — patches not working"
+print("OK — spconv bf16 SubMConv3d working correctly on sm_86 / CUDA 13")
+EOF
+```
+
+---
+
+## Architecture Support
+
+To build for a different GPU, change `TORCH_CUDA_ARCH_LIST`:
+
+| GPU Family | Arch | TORCH_CUDA_ARCH_LIST |
+|------------|------|----------------------|
+| RTX 30xx | sm_86 | `"8.6"` |
+| RTX 40xx | sm_89 | `"8.9"` |
+| RTX 20xx | sm_75 | `"7.5"` |
+| A100 | sm_80 | `"8.0"` |
+
+> sm_89 (RTX 40xx) may also need these patches — the bf16 kernel availability
+> situation is similar. Not tested but likely to work.
+
+---
+
+## Relation to TRELLIS2 / ComfyUI
+
+These patches were developed specifically to run
+[TRELLIS2](https://github.com/microsoft/TRELLIS) via the
+[ComfyUI-TRELLIS2](https://github.com/ComfyUI-TRELLIS2) custom node
+on consumer RTX 30xx hardware.
+
+TRELLIS2 also requires a key-remapping fix in the model loader because
+its VAE checkpoints were saved with the flex_gemm backend's flat parameter
+naming, which differs from spconv's `SparseConv3d` wrapper naming.
+See [Smithjoe1/TRELLIS2](https://github.com/Smithjoe1/TRELLIS2) and
+[Smithjoe1/ComfyUI-TRELLIS2](https://github.com/Smithjoe1/ComfyUI-TRELLIS2)
+for those fixes.
+
+---
+
+## Original README
+
+The original spconv README follows below.
+
+---
+
 [pypi-ver-cpu]: https://img.shields.io/pypi/v/spconv
 [pypi-ver-114]: https://img.shields.io/pypi/v/spconv-cu114
 [pypi-ver-111]: https://img.shields.io/pypi/v/spconv-cu111
@@ -59,6 +369,16 @@
 | CUDA 11.7 | [![PyPI Version][pypi-ver-117]][pypi-url-117] | ```pip install spconv-cu117```| [![pypi monthly download][pypi-download-117]][pypi-url-117]| 
 | CUDA 11.8 | [![PyPI Version][pypi-ver-118]][pypi-url-118] | ```pip install spconv-cu118```| [![pypi monthly download][pypi-download-118]][pypi-url-118]| 
 | CUDA 12.0 | [![PyPI Version][pypi-ver-120]][pypi-url-120] | ```pip install spconv-cu120```| [![pypi monthly download][pypi-download-120]][pypi-url-120]| 
+| CUDA 13.0 | | ```pip install ./spconv-2.3.8-cp312-cp312-linux_x86_64.whl ``| | 
+
+
+```CUDA13.0```
+Updated SPCONV to compile for CUDA13.0
+Fixed a few bugs that were causing issues with Trellis2. 
+
+The TRELLIS2 SC-VAE checkpoints were trained and saved with flex_gemm's flat conv layout, but spconv wraps every sparse conv in a SparseConv3d(self.conv=...) container — causing a systematic key mismatch that silently zero-initializes all conv weights, killing every upsampling transition in the decoder and producing a scattered point-cloud mesh instead of a solid surface.
+See fork of Trellis2 or ComfyUI-TRELLIS2 with additional patches for SparseConv3d loader.
+Also fixed BF16 type error.
 
 
 ```spconv``` is a project that provide heavily-optimized sparse convolution implementation with tensor core support. check [benchmark](docs/BENCHMARK.md) to see how fast spconv 2.x runs.
