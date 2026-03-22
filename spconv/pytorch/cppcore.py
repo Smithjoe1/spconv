@@ -29,6 +29,7 @@ _TORCH_DTYPE_TO_TV = {
     torch.float32: tv.float32,
     torch.float64: tv.float64,
     torch.float16: tv.float16,
+    torch.bfloat16: tv.bfloat16,
     torch.int32: tv.int32,
     torch.int64: tv.int64,
     torch.int8: tv.int8,
@@ -237,13 +238,22 @@ class TorchSpconvMatmul(ExternalSpconvMatmul):
         if not all_weight_is_krsc:
             filters = filters.reshape(-1, *filters.shape[-2:])
             if not is_kc_not_ck:
-                out_features = torch.mm(features, filters[kv_center])
+                _w = filters[kv_center]
+                if _w.dtype != features.dtype:
+                    _w = _w.to(features.dtype)
+                out_features = torch.mm(features, _w)
             else:
-                out_features = torch.mm(features, filters[kv_center].T)
+                _w = filters[kv_center].T
+                if _w.dtype != features.dtype:
+                    _w = _w.to(features.dtype)
+                out_features = torch.mm(features, _w)
         else:
             filters = filters.reshape(out_channel, -1, filters.shape[-1])
             if features.is_cuda or (features.dtype != torch.float16):
-                out_features = torch.mm(features, filters[:, kv_center].T)
+                _w = filters[:, kv_center].T
+                if _w.dtype != features.dtype:
+                    _w = _w.to(features.dtype)
+                out_features = torch.mm(features, _w)
             else:
                 # pytorch 1.12 don't support cpu half mm, f**k pytorch
                 # we need cpu fp16 mm for test only.

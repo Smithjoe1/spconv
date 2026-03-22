@@ -244,6 +244,12 @@ class SparseConvolutionBase:
         if not features.is_contiguous():
             features = features.contiguous()
         algo = self.algo
+        # bf16 has no compiled implicit GEMM kernels for sm_86 (Ampere consumer).
+        # Redirect to Native algo which uses torch.mm and supports any dtype
+        # the GPU handles natively. Must happen before indice pair generation
+        # since the two algos use different indice pair formats.
+        if features.dtype == torch.bfloat16 and algo != ConvAlgo.Native:
+            algo = ConvAlgo.Native
         if self.indice_key is not None:
             datas = input.find_indice_pair(self.indice_key)
             if datas is not None:
