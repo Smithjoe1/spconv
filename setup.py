@@ -185,7 +185,7 @@ if disable_jit is not None and disable_jit == "1":
             cuda_ver_vec = list(map(int, cuda_ver.split(".")))
             cuda_ver_tuple = (cuda_ver_vec[0], cuda_ver_vec[1])
         if cuda_ver_tuple[0] < 11:
-            std = "c++14" 
+            std = "c++17" 
         else:
             std = "c++17"
     if not CUMM_CPU_ONLY_BUILD:

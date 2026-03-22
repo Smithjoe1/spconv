@@ -833,7 +833,7 @@ def indice_conv(features: torch.Tensor,
     if bias is not None:
         bias_tv = torch_tensor_to_tv(bias)
 
-    if SPCONV_CPP_GEMM and GEMM_CPP is not None:
+    if SPCONV_CPP_GEMM and GEMM_CPP is not None and algo != ConvAlgo.Native:
         # print("CPPPPPP!!!", features.device)
         alloc = TorchAllocator(features.device)
         ext_mm = TorchSpconvMatmul(alloc)
@@ -1028,22 +1028,59 @@ def indice_conv(features: torch.Tensor,
         # filter_tv = torch_tensor_to_tv(filters)[profile_idx]
         filter_tv = torch_tensor_to_tv(filters).select(kv_dim, profile_idx)
 
-        tuned_res, min_time = GEMM.tune_and_cache(
-            a,
-            filter_tv,
-            c,
-            False,
-            is_KC_not_CK,
-            False,
-            arch=arch,
-            shuffle_type=ShuffleStrideType.ShuffleAC,
-            a_inds=inp_indices,
-            c_inds=out_indices,
-            alpha=1.0,
-            beta=0.0,
-            hint=AlgoHint.Fowrard.value,
-            stream=stream,
-            use_tf32=constants.SPCONV_ALLOW_TF32)
+        try:
+            tuned_res, min_time = GEMM.tune_and_cache(
+                a,
+                filter_tv,
+                c,
+                False,
+                is_KC_not_CK,
+                False,
+                arch=arch,
+                shuffle_type=ShuffleStrideType.ShuffleAC,
+                a_inds=inp_indices,
+                c_inds=out_indices,
+                alpha=1.0,
+                beta=0.0,
+                hint=AlgoHint.Fowrard.value,
+                stream=stream,
+                use_tf32=constants.SPCONV_ALLOW_TF32)
+        except (RuntimeError, IndexError):
+            # No compiled GEMM kernel for this arch+dtype (e.g. bf16 on sm_86).
+            # Use torch.mm scatter-gather loop directly on CUDA tensors.
+            tuned_res = None
+
+    if tuned_res is None:
+        # torch.mm scatter-gather fallback for dtypes without compiled GEMM kernels.
+        # Mirrors the CPU path but works on CUDA. Supports bf16 natively on Ampere+.
+        inp_buffer = torch.empty([maxnhot, features.shape[1]],
+                                 dtype=features.dtype, device=features.device)
+        out_buffer = torch.zeros([maxnhot, out_channel],
+                                 dtype=features.dtype, device=features.device)
+        for i, nhot in enumerate(indice_pair_num_cpu):
+            if subm and i == kv_center:
+                continue
+            if subm and i > kv_center:
+                nhot = indice_pair_num_cpu[kv - i - 1]
+            if nhot <= 0:
+                continue
+            # Use original torch indice_pairs tensor directly (pair_in/out are TV tensors)
+            _inv = int(inverse)
+            inp_idx = indice_pairs[_inv, i, :nhot].long()
+            out_idx = indice_pairs[1 - _inv, i, :nhot].long()
+            inp_slice = features[inp_idx]
+            filt = filters.select(kv_dim, i)
+            if not is_KC_not_CK:
+                _w = filt
+            else:
+                _w = filt.T
+            if _w.dtype != features.dtype:
+                _w = _w.to(features.dtype)
+            mm_out = torch.mm(inp_slice, _w)
+            # scatter add into out_features
+            out_features.index_add_(0, out_idx, mm_out)
+            inited = True
+        return out_features
     # CONV.stream_synchronize(stream)
     # t = time.time()
     with timer.record("forward", stream):
@@ -1120,7 +1157,7 @@ def indice_conv_backward(features: torch.Tensor,
     assert filters.is_contiguous()
     assert features.is_contiguous()
 
-    if SPCONV_CPP_GEMM and GEMM_CPP is not None:
+    if SPCONV_CPP_GEMM and GEMM_CPP is not None and algo != ConvAlgo.Native:
         alloc = TorchAllocator(features.device)
         ext_mm = TorchSpconvMatmul(alloc)
         alloc.allocated[AllocKeys.Features] = features
@@ -1510,14 +1547,30 @@ def implicit_gemm(features: torch.Tensor,
             fp32_accum = False
         arch = get_arch()
         output_dtype_tv = _TORCH_DTYPE_TO_TV[output_dtype]
-        mask_width, tune_res_cpp = ConvGemmOps.implicit_gemm(
-            alloc, CONV_CPP, features_tv, filters_tv, pair_fwd_tv,
-            pair_mask_fwd_splits_tv, mask_argsort_fwd_splits_tv,
-            num_activate_out, mask_tv, arch, is_train, is_subm, stream,
-            timer_cpp, auto_fp32_accum, fp32_accum, bias_tv, act_alpha, act_beta, act_type,
-            use_tf32=constants.SPCONV_ALLOW_TF32, output_scale=output_scale,
-            scale=scale_tv, output_add=output_add_tv, output_add_scale=output_add_scale,
-            output_dtype=output_dtype_tv)
+        try:
+            mask_width, tune_res_cpp = ConvGemmOps.implicit_gemm(
+                alloc, CONV_CPP, features_tv, filters_tv, pair_fwd_tv,
+                pair_mask_fwd_splits_tv, mask_argsort_fwd_splits_tv,
+                num_activate_out, mask_tv, arch, is_train, is_subm, stream,
+                timer_cpp, auto_fp32_accum, fp32_accum, bias_tv, act_alpha, act_beta, act_type,
+                use_tf32=constants.SPCONV_ALLOW_TF32, output_scale=output_scale,
+                scale=scale_tv, output_add=output_add_tv, output_add_scale=output_add_scale,
+                output_dtype=output_dtype_tv)
+        except RuntimeError as _e:
+            if "can't find suitable algorithm" in str(_e):
+                # No compiled GEMM kernel for this arch+dtype combination.
+                # Fall back to Native algo which uses torch.mm and supports
+                # any dtype the GPU natively handles (including bf16 on sm_80+).
+                return indice_conv(features, filters, indice_pairs, indice_pair_num,
+                                   num_activate_out, inverse=inverse, subm=subm,
+                                   algo=ConvAlgo.Native, timer=timer,
+                                   bias=bias, act_alpha=act_alpha, act_beta=act_beta,
+                                   act_type=act_type, fp32_accum=fp32_accum,
+                                   input_scale=input_scale, input_zero_point=input_zero_point,
+                                   weight_scale=weight_scale, weight_zero_point=weight_zero_point,
+                                   output_scale=output_scale, output_zero_point=output_zero_point,
+                                   output_dtype=output_dtype)
+            raise
         out_features = alloc.allocated[AllocKeys.OutFeatures]
         mask_output_fwd = alloc.allocated.get(AllocKeys.MaskOutputFwd, None)
         if is_train:
