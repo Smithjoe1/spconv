@@ -91,8 +91,7 @@ ImportError: arg(): could not convert default argument 'workspace: tv::Tensor'
 
 ## Patches Applied
 
-Six patches were required. All changes are minimal and surgical — no
-architectural changes, no new dependencies.
+Six patches were required.
 
 ---
 
